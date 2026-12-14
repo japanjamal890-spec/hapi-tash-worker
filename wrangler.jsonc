@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "hapi-tash-api",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-14",
+  "workers_dev": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "hapi-tash-db",
+      "database_id": "caf335b5-a796-4047-b119-527f700facb5"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROOM_HUB",
+        "class_name": "RoomHub"
+      }
+    ]
+  },
+  "exports": {
+    "RoomHub": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
+}
