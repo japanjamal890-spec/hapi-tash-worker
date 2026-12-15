@@ -2298,7 +2298,7 @@ export class RoomHub {
       }
       return new Response("ok");
     }
-
+    
     if (url.pathname === "/connect" && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
       const uid = request.headers.get("X-Hapi-User-Uid") || "";
       if (!uid) return new Response("Unauthorized", { status: 401 });
