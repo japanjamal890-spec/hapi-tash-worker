@@ -1933,6 +1933,101 @@ async function updateRoomSettings(env, uid, body) {
   return json({ ok: true, room: updated });
 }
 
+
+// -------------------------------------
+// ZEGO TOKEN04
+// -------------------------------------
+function zegoBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function zegoPackBytes(bytes) {
+  const packed = new Uint8Array(2 + bytes.length);
+  new DataView(packed.buffer).setUint16(0, bytes.length, false);
+  packed.set(bytes, 2);
+  return packed;
+}
+
+async function generateZegoToken04(appId, userId, serverSecret, effectiveSeconds, payload) {
+  if (!Number.isSafeInteger(appId) || appId <= 0) {
+    throw new Error("Invalid ZEGO App ID");
+  }
+  if (!userId || userId.length > 64) {
+    throw new Error("Invalid ZEGO user ID");
+  }
+  if (!serverSecret || serverSecret.length !== 32) {
+    throw new Error("ZEGO Server Secret must be 32 characters");
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const expire = now + effectiveSeconds;
+
+  const nonceBytes = new Uint8Array(4);
+  crypto.getRandomValues(nonceBytes);
+  const nonce = new DataView(nonceBytes.buffer).getInt32(0, false);
+
+  const content = JSON.stringify({
+    app_id: appId,
+    user_id: userId,
+    ctime: now,
+    expire,
+    nonce,
+    payload,
+  });
+
+  const iv = new Uint8Array(16);
+  crypto.getRandomValues(iv);
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(serverSecret),
+    { name: "AES-CBC" },
+    false,
+    ["encrypt"]
+  );
+
+  const encrypted = new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-CBC", iv },
+      key,
+      new TextEncoder().encode(content)
+    )
+  );
+
+  const packedIv = zegoPackBytes(iv);
+  const packedContent = zegoPackBytes(encrypted);
+
+  const output = new Uint8Array(
+    8 + packedIv.length + packedContent.length
+  );
+
+  new DataView(output.buffer).setBigUint64(0, BigInt(expire), false);
+  output.set(packedIv, 8);
+  output.set(packedContent, 8 + packedIv.length);
+
+  return "04" + zegoBase64(output);
+}
+
+async function zegoUserIdFromFirebaseUid(uid) {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(uid)
+    )
+  );
+
+  return Array.from(
+    digest.slice(0, 16),
+    byte => byte.toString(16).padStart(2, "0")
+  ).join("");
+}
+
+
+
 // -------------------------------------
 // MAIN WORKER
 // -------------------------------------
@@ -2045,6 +2140,68 @@ export default {
     const uid = claims.sub;
 
     try {
+            // ZEGO LIVE AUDIO TOKEN
+      if (path === "/zego/room-token" && request.method === "POST") {
+        const body = await readBody(request);
+        if (!body) return json({ error: "Invalid request body" }, 400);
+
+        const roomId = cleanString(body.roomId, 64);
+        if (!roomId) return json({ error: "Room ID required" }, 400);
+
+        const appId = Number(env.ZEGO_APP_ID);
+        const serverSecret = env.ZEGO_SERVER_SECRET;
+
+        if (!appId || !serverSecret) {
+          return json({ error: "ZEGO server configuration is missing." }, 503);
+        }
+
+        const cutoff = Math.floor(Date.now() / 1000) - 75;
+
+        const present = await env.DB.prepare(`
+          SELECT 1 AS ok FROM room_presence
+          WHERE room_id = ? AND user_uid = ? AND last_seen_at >= ?
+        `).bind(roomId, uid, cutoff).first();
+
+        if (!present) {
+          return json({
+            error: "Enter the room before requesting a voice token."
+          }, 403);
+        }
+
+        const micSeat = await env.DB.prepare(`
+          SELECT 1 AS ok FROM room_mic_seats
+          WHERE room_id = ? AND user_uid = ?
+        `).bind(roomId, uid).first();
+
+        const userId = await zegoUserIdFromFirebaseUid(uid);
+
+        const rtcPayload = JSON.stringify({
+          room_id: roomId,
+          privilege: {
+            "1": 1,
+            "2": micSeat ? 1 : 0
+          },
+          stream_id_list: null
+        });
+
+        const token = await generateZegoToken04(
+          appId,
+          userId,
+          serverSecret,
+          3600,
+          rtcPayload
+        );
+
+        return json({
+          ok: true,
+          appId,
+          roomId,
+          userId,
+          token,
+          expiresIn: 3600,
+          canPublish: !!micSeat
+        });
+      }
       // ROOM API
       if (path === "/rooms" && request.method === "GET") {
         return await getRooms(env, uid, url);
