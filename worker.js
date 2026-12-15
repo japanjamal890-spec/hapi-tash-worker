@@ -1664,7 +1664,7 @@ async function exitRoomPresence(env, uid, body) {
 }
 
 
-async function updateRoomMic(env, uid, body) {
+async function updateRoomMic(env, uid, body, ctx) {
   await ensureRoomsTables(env);
   const roomId = cleanString(body.roomId, 64);
   const action = cleanString(body.action, 12).toLowerCase();
@@ -1727,13 +1727,27 @@ async function updateRoomMic(env, uid, body) {
     }
   }
 
-  await publishRoomState(env, roomId, {
+  const event = {
     type: action === 'take' ? 'mic_taken' : 'mic_left',
     uid,
     seat_no: action === 'take' ? seatNo : null,
     at: Date.now(),
+  };
+
+  // Acknowledge the microphone write immediately. Room snapshot queries and
+  // WebSocket fan-out continue in the background for everyone else.
+  const publishTask = publishRoomState(env, roomId, event);
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(publishTask);
+  } else {
+    await publishTask;
+  }
+
+  return json({
+    ok: true,
+    action,
+    seatNo: action === 'take' ? seatNo : null,
   });
-  return json({ ok: true, room: await getRoomDetailsData(env, uid, roomId) });
 }
 
 async function getRoomChat(env, uid, roomId) {
@@ -1924,7 +1938,7 @@ async function updateRoomSettings(env, uid, body) {
 // -------------------------------------
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
       return new Response(null, {
         status: 204,
@@ -2059,7 +2073,7 @@ export default {
       if (path === "/rooms/mic" && request.method === "POST") {
         const body = await readBody(request);
         if (!body) return json({ error: "Invalid request body" }, 400);
-        return await updateRoomMic(env, uid, body);
+        return await updateRoomMic(env, uid, body, ctx);
       }
       if ((path === "/rooms/exit" || path === "/rooms/leave") && request.method === "POST") {
         const body = await readBody(request);
@@ -2298,7 +2312,7 @@ export class RoomHub {
       }
       return new Response("ok");
     }
-    
+
     if (url.pathname === "/connect" && request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
       const uid = request.headers.get("X-Hapi-User-Uid") || "";
       if (!uid) return new Response("Unauthorized", { status: 401 });
