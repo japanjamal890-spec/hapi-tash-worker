@@ -1358,6 +1358,15 @@ async function getRoomDetailsData(env, uid, roomId) {
   await env.DB.prepare(
     'DELETE FROM room_presence WHERE room_id = ? AND last_seen_at < ?'
   ).bind(roomId, presenceCutoff).run();
+  await env.DB.prepare(`
+    DELETE FROM room_mic_seats
+    WHERE room_id = ? AND NOT EXISTS (
+      SELECT 1 FROM room_presence rp
+      WHERE rp.room_id = room_mic_seats.room_id
+        AND rp.user_uid = room_mic_seats.user_uid
+        AND rp.last_seen_at >= ?
+    )
+  `).bind(roomId, presenceCutoff).run();
   const activePresence = await env.DB.prepare(
     'SELECT COUNT(*) AS count FROM room_presence WHERE room_id = ?'
   ).bind(roomId).first();
@@ -1408,13 +1417,14 @@ async function getRoomDetailsData(env, uid, roomId) {
     ORDER BY CASE WHEN rp.user_uid = ? THEN 0 ELSE 1 END, rp.last_seen_at DESC
   `).bind(uid, room.owner_uid, roomId, presenceCutoff, room.owner_uid).all();
   return {
-  ...room,
-  members: seats,
-  mic_seats: micSeats,
-  crew: crewResult.results || [],
-  visitors: visitorsResult.results || [],
-  online_count: (visitorsResult.results || []).length,
-};
+    ...room,
+    members: seats,
+    mic_seats: micSeats,
+    crew: crewResult.results || [],
+    visitors: visitorsResult.results || [],
+    online_count: (visitorsResult.results || []).length,
+  };
+}
 
 async function getRoomDetails(env, uid, roomId) {
   await ensureRoomsTables(env);
@@ -1556,7 +1566,35 @@ async function publishRoomState(env, roomId, event) {
     WHERE rp.room_id = ? AND rp.last_seen_at >= ?
     ORDER BY CASE WHEN rp.user_uid = ? THEN 0 ELSE 1 END, rp.entered_at ASC
   `).bind(room.owner_uid, roomId, now - 75, room.owner_uid).all();
-  const snapshot = { room, users: people.results || [], count: people.results?.length || 0, updatedAt: Date.now() };
+  await env.DB.prepare(`
+    DELETE FROM room_mic_seats
+    WHERE room_id = ? AND NOT EXISTS (
+      SELECT 1 FROM room_presence rp
+      WHERE rp.room_id = room_mic_seats.room_id
+        AND rp.user_uid = room_mic_seats.user_uid
+        AND rp.last_seen_at >= ?
+    )
+  `).bind(roomId, now - 75).run();
+  const micResult = await env.DB.prepare(`
+    SELECT ms.seat_no, ms.user_uid, u.public_id, u.name, u.photo_url,
+      CASE WHEN ms.user_uid = ? THEN 1 ELSE 0 END AS is_owner
+    FROM room_mic_seats ms
+    JOIN users u ON u.uid = ms.user_uid
+    JOIN room_presence rp ON rp.room_id = ms.room_id AND rp.user_uid = ms.user_uid
+    WHERE ms.room_id = ? AND rp.last_seen_at >= ?
+    ORDER BY ms.seat_no ASC
+  `).bind(room.owner_uid, roomId, now - 75).all();
+  const micSeats = Array.from({ length: 15 }, (_, index) => {
+    const occupied = (micResult.results || []).find(item => item.seat_no === index + 1);
+    return occupied || { seat_no: index + 1, empty: true };
+  });
+  const snapshot = {
+    room,
+    users: people.results || [],
+    mic_seats: micSeats,
+    count: people.results?.length || 0,
+    updatedAt: Date.now(),
+  };
   const id = env.ROOM_HUB.idFromName(roomId);
   const stub = env.ROOM_HUB.get(id);
   try {
@@ -1598,6 +1636,8 @@ async function enterRoomPresence(env, uid, body) {
   if (!existingPresence) {
     const entrant = await env.DB.prepare('SELECT public_id, name, photo_url FROM users WHERE uid = ?').bind(uid).first();
     await publishRoomState(env, roomId, { type: 'user_entered', user: { uid, public_id: entrant?.public_id || '', name: entrant?.name || 'User', photo_url: entrant?.photo_url || '' }, at: Date.now() });
+  } else {
+    await publishRoomState(env, roomId, { type: 'presence_heartbeat', uid, at: Date.now() });
   }
   return json({ ok: true, present: true, room: await getRoomDetailsData(env, uid, roomId) });
 }
@@ -1609,9 +1649,10 @@ async function exitRoomPresence(env, uid, body) {
   const room = await env.DB.prepare('SELECT id FROM rooms WHERE id = ?').bind(roomId).first();
   if (!room) return json({ error: 'Room not found' }, 404);
 
-  await env.DB.prepare(
-    'DELETE FROM room_presence WHERE room_id = ? AND user_uid = ?'
-  ).bind(roomId, uid).run();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM room_mic_seats WHERE room_id = ? AND user_uid = ?').bind(roomId, uid),
+    env.DB.prepare('DELETE FROM room_presence WHERE room_id = ? AND user_uid = ?').bind(roomId, uid),
+  ]);
   const remaining = await env.DB.prepare(
     'SELECT COUNT(*) AS count FROM room_presence WHERE room_id = ? AND last_seen_at >= ?'
   ).bind(roomId, Math.floor(Date.now() / 1000) - 75).first();
@@ -1620,6 +1661,79 @@ async function exitRoomPresence(env, uid, body) {
   }
   await publishRoomState(env, roomId, { type: 'user_exited', uid, at: Date.now() });
   return json({ ok: true, exited: true, roomEmpty: !(remaining?.count || 0) });
+}
+
+
+async function updateRoomMic(env, uid, body) {
+  await ensureRoomsTables(env);
+  const roomId = cleanString(body.roomId, 64);
+  const action = cleanString(body.action, 12).toLowerCase();
+  const seatNo = Number(body.seatNo);
+  if (!roomId || !['take', 'leave'].includes(action)) {
+    return json({ error: 'Invalid microphone request.' }, 400);
+  }
+
+  const room = await env.DB.prepare('SELECT id FROM rooms WHERE id = ?').bind(roomId).first();
+  if (!room) return json({ error: 'Room not found.' }, 404);
+
+  const now = Math.floor(Date.now() / 1000);
+  const presence = await env.DB.prepare(`
+    SELECT 1 AS ok FROM room_presence
+    WHERE room_id = ? AND user_uid = ? AND last_seen_at >= ?
+  `).bind(roomId, uid, now - 75).first();
+  if (!presence) return json({ error: 'Enter the room before using a microphone.' }, 403);
+
+  if (action === 'leave') {
+    await env.DB.prepare(
+      'DELETE FROM room_mic_seats WHERE room_id = ? AND user_uid = ?'
+    ).bind(roomId, uid).run();
+  } else {
+    if (!Number.isInteger(seatNo) || seatNo < 1 || seatNo > 15) {
+      return json({ error: 'Invalid microphone number.' }, 400);
+    }
+
+    const occupied = await env.DB.prepare(`
+      SELECT user_uid FROM room_mic_seats WHERE room_id = ? AND seat_no = ?
+    `).bind(roomId, seatNo).first();
+    if (occupied && occupied.user_uid !== uid) {
+      return json({ error: 'This microphone is already occupied.' }, 409);
+    }
+
+    // One conditional UPSERT moves an existing user or adds a new user.
+    // If another user wins the seat, the statement inserts/updates nothing,
+    // leaving this user's previous seat untouched.
+    await env.DB.prepare(`
+      INSERT INTO room_mic_seats (room_id, user_uid, seat_no)
+      SELECT ?, ?, ?
+      WHERE NOT EXISTS (
+        SELECT 1 FROM room_mic_seats
+        WHERE room_id = ? AND seat_no = ? AND user_uid != ?
+      )
+      ON CONFLICT(room_id, user_uid)
+      DO UPDATE SET seat_no = excluded.seat_no, joined_at = CURRENT_TIMESTAMP
+      WHERE NOT EXISTS (
+        SELECT 1 FROM room_mic_seats occupied
+        WHERE occupied.room_id = excluded.room_id
+          AND occupied.seat_no = excluded.seat_no
+          AND occupied.user_uid != excluded.user_uid
+      )
+    `).bind(roomId, uid, seatNo, roomId, seatNo, uid).run();
+
+    const assigned = await env.DB.prepare(
+      'SELECT seat_no FROM room_mic_seats WHERE room_id = ? AND user_uid = ?'
+    ).bind(roomId, uid).first();
+    if (!assigned || assigned.seat_no !== seatNo) {
+      return json({ error: 'This microphone is already occupied.' }, 409);
+    }
+  }
+
+  await publishRoomState(env, roomId, {
+    type: action === 'take' ? 'mic_taken' : 'mic_left',
+    uid,
+    seat_no: action === 'take' ? seatNo : null,
+    at: Date.now(),
+  });
+  return json({ ok: true, room: await getRoomDetailsData(env, uid, roomId) });
 }
 
 async function getRoomChat(env, uid, roomId) {
@@ -1878,6 +1992,7 @@ export default {
       "/rooms/join",
       "/rooms/enter",
       "/rooms/heartbeat",
+      "/rooms/mic",
       "/rooms/exit",
       "/rooms/leave",
       "/rooms/chat",
@@ -1940,6 +2055,11 @@ export default {
         const body = await readBody(request);
         if (!body) return json({ error: "Invalid request body" }, 400);
         return await enterRoomPresence(env, uid, body);
+      }
+      if (path === "/rooms/mic" && request.method === "POST") {
+        const body = await readBody(request);
+        if (!body) return json({ error: "Invalid request body" }, 400);
+        return await updateRoomMic(env, uid, body);
       }
       if ((path === "/rooms/exit" || path === "/rooms/leave") && request.method === "POST") {
         const body = await readBody(request);
