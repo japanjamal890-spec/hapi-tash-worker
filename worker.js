@@ -1128,6 +1128,21 @@ async function ensureRoomsTables(env) {
       UNIQUE(room_id, seat_no),
       FOREIGN KEY(room_id) REFERENCES rooms(id) ON DELETE CASCADE
     )`),
+
+
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS room_mic_seats (
+  room_id TEXT NOT NULL,
+  user_uid TEXT NOT NULL,
+  seat_no INTEGER NOT NULL CHECK(seat_no BETWEEN 1 AND 15),
+  joined_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(room_id, user_uid),
+  UNIQUE(room_id, seat_no),
+  FOREIGN KEY(room_id) REFERENCES rooms(id) ON DELETE CASCADE
+)`),
+env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_room_mic_seats_room ON room_mic_seats(room_id, seat_no)`),
+
+
+    
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS room_crew (
       room_id TEXT NOT NULL,
       user_uid TEXT NOT NULL,
@@ -1359,6 +1374,21 @@ async function getRoomDetailsData(env, uid, roomId) {
     const member = (members.results || []).find(x => x.seat_no === i + 1);
     return member || { seat_no: i + 1, empty: true };
   });
+  const micResult = await env.DB.prepare(`
+    SELECT ms.seat_no, ms.user_uid, u.public_id, u.name, u.photo_url,
+      ms.user_uid = ? AS is_me,
+      ms.user_uid = ? AS is_owner
+    FROM room_mic_seats ms
+    JOIN users u ON u.uid = ms.user_uid
+    WHERE ms.room_id = ?
+    ORDER BY ms.seat_no ASC
+  `).bind(uid, room.owner_uid, roomId).all();
+
+  const micSeats = Array.from({ length: 15 }, (_, i) => {
+    const member = (micResult.results || []).find(x => x.seat_no === i + 1);
+    return member || { seat_no: i + 1, empty: true };
+  });
+  
   const crewResult = await env.DB.prepare(`
     SELECT rc.user_uid, rc.joined_at, u.public_id, u.name, u.photo_url,
       rc.user_uid = ? AS is_me, rc.user_uid = ? AS is_owner,
@@ -1378,13 +1408,13 @@ async function getRoomDetailsData(env, uid, roomId) {
     ORDER BY CASE WHEN rp.user_uid = ? THEN 0 ELSE 1 END, rp.last_seen_at DESC
   `).bind(uid, room.owner_uid, roomId, presenceCutoff, room.owner_uid).all();
   return {
-    ...room,
-    members: seats,
-    crew: crewResult.results || [],
-    visitors: visitorsResult.results || [],
-    online_count: (visitorsResult.results || []).length,
-  };
-}
+  ...room,
+  members: seats,
+  mic_seats: micSeats,
+  crew: crewResult.results || [],
+  visitors: visitorsResult.results || [],
+  online_count: (visitorsResult.results || []).length,
+};
 
 async function getRoomDetails(env, uid, roomId) {
   await ensureRoomsTables(env);
