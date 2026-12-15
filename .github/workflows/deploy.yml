@@ -2,6 +2,7 @@
 name: Deploy Hapi Tash Worker
 
 on:
+  push:
   workflow_dispatch:
 
 permissions:
@@ -13,11 +14,19 @@ concurrency:
 
 jobs:
   deploy:
+    name: Build and Deploy Worker
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Worker source
         uses: actions/checkout@v4
+
+      - name: Check Wrangler config
+        run: |
+          test -f wrangler.jsonc || {
+            echo "ERROR: wrangler.jsonc not found"
+            exit 1
+          }
 
       - name: Deploy to Cloudflare
         uses: cloudflare/wrangler-action@v4
