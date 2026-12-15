@@ -2017,6 +2017,8 @@ export default {
       "/rooms/crew/role/remove",
       "/rooms/crew/remove",
       "/profile/me",
+      "/zego/token",
+      "/zego/room-token",
     ];
 
     if (!allowedRoutes.includes(path)) {
