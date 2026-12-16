@@ -1135,6 +1135,7 @@ async function ensureRoomsTables(env) {
   user_uid TEXT NOT NULL,
   seat_no INTEGER NOT NULL CHECK(seat_no BETWEEN 1 AND 15),
   joined_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  is_muted INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(room_id, user_uid),
   UNIQUE(room_id, seat_no),
   FOREIGN KEY(room_id) REFERENCES rooms(id) ON DELETE CASCADE
@@ -1203,6 +1204,12 @@ env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_room_mic_seats_room ON room_mic_s
       FOREIGN KEY(room_id) REFERENCES rooms(id) ON DELETE CASCADE
     )`),
   ]);
+
+  // Backward-compatible microphone mute-state migration for existing databases.
+  const micSeatColumns = await env.DB.prepare('PRAGMA table_info(room_mic_seats)').all();
+  if (!(micSeatColumns.results || []).some(column => column.name === 'is_muted')) {
+    await env.DB.prepare('ALTER TABLE room_mic_seats ADD COLUMN is_muted INTEGER NOT NULL DEFAULT 0').run();
+  }
 
   const roomColumns = await env.DB.prepare('PRAGMA table_info(rooms)').all();
   if (!(roomColumns.results || []).some(column => column.name === 'country')) {
@@ -1384,7 +1391,7 @@ async function getRoomDetailsData(env, uid, roomId) {
     return member || { seat_no: i + 1, empty: true };
   });
   const micResult = await env.DB.prepare(`
-    SELECT ms.seat_no, ms.user_uid, u.public_id, u.name, u.photo_url,
+    SELECT ms.seat_no, ms.user_uid, ms.is_muted, u.public_id, u.name, u.photo_url,
       ms.user_uid = ? AS is_me,
       ms.user_uid = ? AS is_owner
     FROM room_mic_seats ms
@@ -1576,7 +1583,7 @@ async function publishRoomState(env, roomId, event) {
     )
   `).bind(roomId, now - 75).run();
   const micResult = await env.DB.prepare(`
-    SELECT ms.seat_no, ms.user_uid, u.public_id, u.name, u.photo_url,
+    SELECT ms.seat_no, ms.user_uid, ms.is_muted, u.public_id, u.name, u.photo_url,
       CASE WHEN ms.user_uid = ? THEN 1 ELSE 0 END AS is_owner
     FROM room_mic_seats ms
     JOIN users u ON u.uid = ms.user_uid
@@ -1669,7 +1676,7 @@ async function updateRoomMic(env, uid, body, ctx) {
   const roomId = cleanString(body.roomId, 64);
   const action = cleanString(body.action, 12).toLowerCase();
   const seatNo = Number(body.seatNo);
-  if (!roomId || !['take', 'leave'].includes(action)) {
+  if (!roomId || !['take', 'leave', 'mute', 'unmute'].includes(action)) {
     return json({ error: 'Invalid microphone request.' }, 400);
   }
 
@@ -1683,10 +1690,31 @@ async function updateRoomMic(env, uid, body, ctx) {
   `).bind(roomId, uid, now - 75).first();
   if (!presence) return json({ error: 'Enter the room before using a microphone.' }, 403);
 
+  let assignedSeatNo = null;
+  let isMuted = false;
+
   if (action === 'leave') {
-    await env.DB.prepare(
-      'DELETE FROM room_mic_seats WHERE room_id = ? AND user_uid = ?'
-    ).bind(roomId, uid).run();
+    const current = await env.DB.prepare(
+      'SELECT seat_no FROM room_mic_seats WHERE room_id = ? AND user_uid = ?'
+    ).bind(roomId, uid).first();
+    assignedSeatNo = current?.seat_no ?? null;
+    if (current) {
+      await env.DB.prepare(
+        'DELETE FROM room_mic_seats WHERE room_id = ? AND user_uid = ?'
+      ).bind(roomId, uid).run();
+    }
+  } else if (action === 'mute' || action === 'unmute') {
+    const current = await env.DB.prepare(
+      'SELECT seat_no, is_muted FROM room_mic_seats WHERE room_id = ? AND user_uid = ?'
+    ).bind(roomId, uid).first();
+    if (!current) return json({ error: 'Take a microphone seat before changing mute status.' }, 409);
+
+    assignedSeatNo = current.seat_no;
+    isMuted = action === 'mute';
+    await env.DB.prepare(`
+      UPDATE room_mic_seats SET is_muted = ?
+      WHERE room_id = ? AND user_uid = ?
+    `).bind(isMuted ? 1 : 0, roomId, uid).run();
   } else {
     if (!Number.isInteger(seatNo) || seatNo < 1 || seatNo > 15) {
       return json({ error: 'Invalid microphone number.' }, 400);
@@ -1699,9 +1727,7 @@ async function updateRoomMic(env, uid, body, ctx) {
       return json({ error: 'This microphone is already occupied.' }, 409);
     }
 
-    // One conditional UPSERT moves an existing user or adds a new user.
-    // If another user wins the seat, the statement inserts/updates nothing,
-    // leaving this user's previous seat untouched.
+    // Taking or moving a seat preserves the current mute state for this user.
     await env.DB.prepare(`
       INSERT INTO room_mic_seats (room_id, user_uid, seat_no)
       SELECT ?, ?, ?
@@ -1720,22 +1746,30 @@ async function updateRoomMic(env, uid, body, ctx) {
     `).bind(roomId, uid, seatNo, roomId, seatNo, uid).run();
 
     const assigned = await env.DB.prepare(
-      'SELECT seat_no FROM room_mic_seats WHERE room_id = ? AND user_uid = ?'
+      'SELECT seat_no, is_muted FROM room_mic_seats WHERE room_id = ? AND user_uid = ?'
     ).bind(roomId, uid).first();
     if (!assigned || assigned.seat_no !== seatNo) {
       return json({ error: 'This microphone is already occupied.' }, 409);
     }
+    assignedSeatNo = assigned.seat_no;
+    isMuted = Number(assigned.is_muted) === 1;
   }
 
+  const eventType = {
+    take: 'mic_taken',
+    leave: 'mic_left',
+    mute: 'mic_muted',
+    unmute: 'mic_unmuted',
+  }[action];
   const event = {
-    type: action === 'take' ? 'mic_taken' : 'mic_left',
+    type: eventType,
     uid,
-    seat_no: action === 'take' ? seatNo : null,
+    seat_no: assignedSeatNo,
+    is_muted: action === 'leave' ? null : (isMuted ? 1 : 0),
     at: Date.now(),
   };
 
-  // Acknowledge the microphone write immediately. Room snapshot queries and
-  // WebSocket fan-out continue in the background for everyone else.
+  // Acknowledge the microphone write immediately; fan-out continues in background.
   const publishTask = publishRoomState(env, roomId, event);
   if (ctx && typeof ctx.waitUntil === 'function') {
     ctx.waitUntil(publishTask);
@@ -1746,7 +1780,8 @@ async function updateRoomMic(env, uid, body, ctx) {
   return json({
     ok: true,
     action,
-    seatNo: action === 'take' ? seatNo : null,
+    seatNo: assignedSeatNo,
+    isMuted: action === 'leave' ? false : isMuted,
   });
 }
 
@@ -2142,6 +2177,7 @@ export default {
     try {
             // ZEGO LIVE AUDIO TOKEN
       if (path === "/zego/room-token" && request.method === "POST") {
+        await ensureRoomsTables(env);
         const body = await readBody(request);
         if (!body) return json({ error: "Invalid request body" }, 400);
 
@@ -2169,7 +2205,7 @@ export default {
         }
 
         const micSeat = await env.DB.prepare(`
-          SELECT 1 AS ok FROM room_mic_seats
+          SELECT seat_no, is_muted FROM room_mic_seats
           WHERE room_id = ? AND user_uid = ?
         `).bind(roomId, uid).first();
 
@@ -2199,7 +2235,9 @@ export default {
           userId,
           token,
           expiresIn: 3600,
-          canPublish: !!micSeat
+          canPublish: !!micSeat,
+          isMuted: !!micSeat && Number(micSeat.is_muted) === 1,
+          seatNo: micSeat?.seat_no ?? null
         });
       }
       // ROOM API
