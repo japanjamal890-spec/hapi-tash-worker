@@ -2501,8 +2501,19 @@ export class RoomHub {
     const url = new URL(request.url);
     if (url.pathname === "/publish" && request.method === "POST") {
       const payload = await request.json();
-      if (!payload || !payload.snapshot) return new Response("Invalid payload", { status: 400 });
-      await this.state.storage.put("snapshot", payload.snapshot);
+if (!payload || !payload.snapshot) {
+  return new Response("Invalid payload", { status: 400 });
+}
+
+const currentSnapshot = await this.state.storage.get("snapshot");
+const incomingUpdatedAt = Number(payload.snapshot.updatedAt) || 0;
+const currentUpdatedAt = Number(currentSnapshot?.updatedAt) || 0;
+
+if (currentSnapshot && incomingUpdatedAt <= currentUpdatedAt) {
+  return new Response("stale snapshot ignored", { status: 200 });
+}
+
+await this.state.storage.put("snapshot", payload.snapshot);
       const message = JSON.stringify({ type: "room_update", snapshot: payload.snapshot, event: payload.event || null });
       for (const socket of this.state.getWebSockets()) {
         try { socket.send(message); } catch { try { socket.close(1011, "Send failed"); } catch {} }
