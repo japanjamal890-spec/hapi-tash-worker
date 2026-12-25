@@ -1430,8 +1430,12 @@ async function getRoomDetailsData(env, uid, roomId) {
     WHERE rp.room_id = ? AND rp.last_seen_at >= ?
     ORDER BY CASE WHEN rp.user_uid = ? THEN 0 ELSE 1 END, rp.last_seen_at DESC
   `).bind(uid, room.owner_uid, roomId, presenceCutoff, room.owner_uid).all();
+  await ensureModeration(env);
+  const myRole = await roomRole(env,roomId,uid);
+  const permissionRows = await env.DB.prepare('SELECT permission FROM room_permissions WHERE room_id=? AND role=? AND enabled=1').bind(roomId,myRole).all();
   return {
     ...room,
+    my_permissions: myRole === 'leader' ? moderationPermissions : (permissionRows.results || []).map(x=>x.permission),
     members: seats,
     mic_seats: micSeats,
     crew: crewResult.results || [],
@@ -1629,6 +1633,14 @@ async function enterRoomPresence(env, uid, body) {
   const room = await env.DB.prepare('SELECT id FROM rooms WHERE id = ?').bind(roomId).first();
   if (!room) return json({ error: 'Room not found' }, 404);
 
+  await ensureModeration(env);
+  const owner = await env.DB.prepare('SELECT owner_uid FROM rooms WHERE id=?').bind(roomId).first();
+  const restricted = await env.DB.prepare(`SELECT action FROM room_moderation WHERE room_id=? AND target_uid=? AND active=1 AND action IN ('kick','ban') LIMIT 1`).bind(roomId,uid).first();
+  if (restricted && owner.owner_uid !== uid) return json({error:'You are kicked or banned from this room.'},403);
+  const lock = await env.DB.prepare('SELECT code FROM room_locks WHERE room_id=?').bind(roomId).first();
+  const alreadyInside = await env.DB.prepare('SELECT 1 FROM room_presence WHERE room_id=? AND user_uid=? AND last_seen_at>=?').bind(roomId,uid,Math.floor(Date.now()/1000)-75).first();
+  if (lock && owner.owner_uid !== uid && !alreadyInside && String(body.code || '') !== lock.code)
+    return json({error:'Room code required',codeRequired:true},403);
   const now = Math.floor(Date.now() / 1000);
   const nowMs = Date.now();
   const cutoff = now - 75;
@@ -2147,7 +2159,7 @@ async function micInviteApi(env, uid, body, operation, ctx) {
 
   if (operation === 'send') {
     const role = await micInviteRole(env, roomId, uid);
-    if (!role) return json({error: 'Only Leader, Deputy or Incharge can invite'}, 403);
+    if (!await roomAllowed(env,roomId,uid,'invite_mic')) return json({error: 'Permission denied'}, 403);
     const target = cleanString(body.userUid, 128);
     const seat = Number(body.seatNo);
     if (!target || target === uid || !Number.isInteger(seat) || seat < 1 || seat > 15)
@@ -2183,7 +2195,7 @@ async function micInviteApi(env, uid, body, operation, ctx) {
       if (!res.meta.changes) return json({error: 'Invitation already handled'}, 409);
       return json({ok: true});
     }
-    if (!(await micInviteRole(env, roomId, invite.sender_uid)))
+    if (!(await roomAllowed(env, roomId, invite.sender_uid, 'invite_mic')))
       return json({error: 'Inviter no longer has permission'}, 403);
     // The conditional insert and status update execute in one D1 transaction.
     const results = await env.DB.batch([
@@ -2192,9 +2204,7 @@ async function micInviteApi(env, uid, body, operation, ctx) {
         WHERE i.id = ? AND i.receiver_uid = ? AND i.status = 'pending'
           AND i.created_at >= ?
           AND EXISTS(SELECT 1 FROM room_presence p WHERE p.room_id = i.room_id AND p.user_uid = i.receiver_uid AND p.last_seen_at >= ?)
-          AND EXISTS(SELECT 1 FROM rooms r WHERE r.id = i.room_id AND
-            (r.owner_uid = i.sender_uid OR EXISTS(SELECT 1 FROM room_crew_roles cr
-              WHERE cr.room_id = i.room_id AND cr.user_uid = i.sender_uid AND cr.role IN ('deputy','incharge'))))`)
+`)
         .bind(id,uid,now-60,now-75),
       env.DB.prepare(`UPDATE room_mic_invites SET status = 'accepted', updated_at = ?
         WHERE id = ? AND receiver_uid = ? AND status = 'pending' AND changes() = 1`)
@@ -2212,6 +2222,130 @@ async function micInviteApi(env, uid, body, operation, ctx) {
 // -------------------------------------
 // MAIN WORKER
 // -------------------------------------
+
+
+// Room moderation and role permissions
+let moderationReady = false;
+async function ensureModeration(env) {
+  if (moderationReady) return;
+  await env.DB.batch([
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS room_permissions (
+      room_id TEXT NOT NULL, role TEXT NOT NULL, permission TEXT NOT NULL,
+      enabled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(room_id,role,permission))`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS room_moderation (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL,
+      target_uid TEXT NOT NULL, actor_uid TEXT NOT NULL, action TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1, actor_role TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`),
+    env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_room_mod ON room_moderation(room_id,target_uid,action,active)`),
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS room_locks (
+      room_id TEXT PRIMARY KEY, code TEXT NOT NULL)`)
+  ]);
+  moderationReady = true;
+}
+const moderationPermissions = ['give_mic','remove_mic','mute_mic','invite_mic','kick','ban','unban','room_lock','view_records','invite_crew'];
+async function roomRole(env, roomId, uid) {
+  const r = await env.DB.prepare(`SELECT CASE WHEN r.owner_uid = ? THEN 'leader'
+    WHEN EXISTS(SELECT 1 FROM room_crew_roles c WHERE c.room_id=r.id AND c.user_uid=? AND c.role='deputy') THEN 'deputy'
+    WHEN EXISTS(SELECT 1 FROM room_crew_roles c WHERE c.room_id=r.id AND c.user_uid=? AND c.role='incharge') THEN 'incharge'
+    ELSE 'crew' END AS role FROM rooms r WHERE r.id=?`).bind(uid,uid,uid,roomId).first();
+  return r?.role || '';
+}
+async function roomAllowed(env, roomId, uid, permission) {
+  await ensureModeration(env);
+  const role = await roomRole(env,roomId,uid);
+  if (role === 'leader') return true;
+  if (!role) return false;
+  const member = await env.DB.prepare('SELECT 1 FROM room_crew WHERE room_id=? AND user_uid=?').bind(roomId,uid).first();
+  if (!member) return false;
+  const row = await env.DB.prepare('SELECT enabled FROM room_permissions WHERE room_id=? AND role=? AND permission=?').bind(roomId,role,permission).first();
+  return Number(row?.enabled) === 1;
+}
+async function roomModeration(env, uid, body, ctx) {
+  await ensureRoomsTables(env); await ensureModeration(env);
+  const roomId = cleanString(body.roomId,64), op = cleanString(body.operation,32);
+  const room = await env.DB.prepare('SELECT owner_uid FROM rooms WHERE id=?').bind(roomId).first();
+  if (!room) return json({error:'Room not found'},404);
+  const owner = room.owner_uid === uid;
+  if (op === 'permissions') {
+    if (!owner) return json({error:'Leader only'},403);
+    const rows = await env.DB.prepare('SELECT role,permission,enabled FROM room_permissions WHERE room_id=?').bind(roomId).all();
+    return json({ok:true, permissions:rows.results || []});
+  }
+  if (op === 'set_permission') {
+    if (!owner) return json({error:'Leader only'},403);
+    const role=cleanString(body.role,16), permission=cleanString(body.permission,32);
+    if (!['deputy','incharge','crew'].includes(role) || !moderationPermissions.includes(permission) || typeof body.enabled !== 'boolean')
+      return json({error:'Invalid permission'},400);
+    await env.DB.prepare(`INSERT INTO room_permissions(room_id,role,permission,enabled) VALUES(?,?,?,?)
+      ON CONFLICT(room_id,role,permission) DO UPDATE SET enabled=excluded.enabled`).bind(roomId,role,permission,body.enabled?1:0).run();
+    return json({ok:true});
+  }
+  if (op === 'lock') {
+    if (!await roomAllowed(env,roomId,uid,'room_lock')) return json({error:'Permission denied'},403);
+    if (body.enabled === false) await env.DB.prepare('DELETE FROM room_locks WHERE room_id=?').bind(roomId).run();
+    else {
+      const code=cleanString(body.code,6);
+      if (!/^\d{6}$/.test(code)) return json({error:'Enter a 6 digit code'},400);
+      await env.DB.prepare('INSERT INTO room_locks(room_id,code) VALUES(?,?) ON CONFLICT(room_id) DO UPDATE SET code=excluded.code').bind(roomId,code).run();
+    }
+    return json({ok:true});
+  }
+  if (op === 'lock_status') {
+    const lock=await env.DB.prepare('SELECT 1 AS locked FROM room_locks WHERE room_id=?').bind(roomId).first();
+    return json({ok:true,locked:!!lock});
+  }
+  if (op === 'records') {
+    if (!await roomAllowed(env,roomId,uid,'view_records') && !await roomAllowed(env,roomId,uid,'kick') && !await roomAllowed(env,roomId,uid,'unban')) return json({error:'Permission denied'},403);
+    const rows=await env.DB.prepare(`SELECT m.id,m.action,m.active,m.created_at,m.target_uid,m.actor_uid,
+      u.name,u.photo_url,u.public_id,a.name AS actor_name,
+      m.actor_role AS actor_role
+      FROM room_moderation m JOIN users u ON u.uid=m.target_uid
+      LEFT JOIN users a ON a.uid=m.actor_uid JOIN rooms r ON r.id=m.room_id
+      WHERE m.room_id=? ORDER BY m.id DESC LIMIT 1000`).bind(roomId).all();
+    return json({ok:true,records:rows.results || []});
+  }
+  const action=cleanString(body.action,20), target=cleanString(body.userUid,128);
+  if (op !== 'action' || !['kick','ban','unban','unkick','remove_mic','give_mic','mute_mic'].includes(action) || !target)
+    return json({error:'Invalid action'},400);
+  const permission=({kick:'kick',ban:'ban',unban:'unban',unkick:'kick',remove_mic:'remove_mic',give_mic:'give_mic',mute_mic:'mute_mic'})[action];
+  if (!await roomAllowed(env,roomId,uid,permission)) return json({error:'Permission denied'},403);
+  if (target === room.owner_uid || target === uid) return json({error:'Cannot target this user'},400);
+  const user=await env.DB.prepare('SELECT uid FROM users WHERE uid=?').bind(target).first();
+  if (!user) return json({error:'User not found'},404);
+  const targetRole=await roomRole(env,roomId,target), actorRole=await roomRole(env,roomId,uid);
+  if (!owner && (targetRole==='deputy' || (targetRole==='incharge' && actorRole!=='deputy')))
+    return json({error:'Cannot moderate this role'},403);
+  if (action==='give_mic' || action==='mute_mic') {
+    const present=await env.DB.prepare('SELECT 1 FROM room_presence WHERE room_id=? AND user_uid=? AND last_seen_at>=?').bind(roomId,target,Math.floor(Date.now()/1000)-75).first();
+    if (!present) return json({error:'User is not in room'},409);
+    if (action==='mute_mic') {
+      const result=await env.DB.prepare('UPDATE room_mic_seats SET is_muted=1 WHERE room_id=? AND user_uid=?').bind(roomId,target).run();
+      if (!result.meta.changes) return json({error:'User is not on mic'},409);
+    } else {
+      const seat=Number(body.seatNo);
+      if (!Number.isInteger(seat) || seat<1 || seat>15) return json({error:'Choose a mic seat'},400);
+      const result=await env.DB.prepare('INSERT OR IGNORE INTO room_mic_seats(room_id,user_uid,seat_no,is_muted) VALUES(?,?,?,0)').bind(roomId,target,seat).run();
+      if (!result.meta.changes) return json({error:'Mic or user already seated'},409);
+    }
+    const task=publishRoomState(env,roomId,{type:'moderation',action,uid:target,at:Date.now()});
+    if (ctx?.waitUntil) ctx.waitUntil(task); else await task;
+    return json({ok:true});
+  }
+  const statements=[];
+  if (action==='unban' || action==='unkick') {
+    statements.push(env.DB.prepare('UPDATE room_moderation SET active=0 WHERE room_id=? AND target_uid=? AND action=? AND active=1').bind(roomId,target,action==='unban'?'ban':'kick'));
+  } else {
+    if (action==='kick' || action==='ban') {
+      statements.push(env.DB.prepare('DELETE FROM room_presence WHERE room_id=? AND user_uid=?').bind(roomId,target));
+    }
+    statements.push(env.DB.prepare('DELETE FROM room_mic_seats WHERE room_id=? AND user_uid=?').bind(roomId,target));
+    statements.push(env.DB.prepare('INSERT INTO room_moderation(room_id,target_uid,actor_uid,action,active,actor_role) VALUES(?,?,?,?,?,?)').bind(roomId,target,uid,action,action==='remove_mic'?0:1,actorRole[0].toUpperCase()+actorRole.slice(1)));
+  }
+  await env.DB.batch(statements);
+  const task=publishRoomState(env,roomId,{type:'moderation',action,uid:target,at:Date.now()});
+  if (ctx?.waitUntil) ctx.waitUntil(task); else await task;
+  return json({ok:true});
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -2290,6 +2424,7 @@ export default {
       "/rooms/chat/send",
       "/rooms/description",
       "/rooms/settings",
+      "/rooms/moderation",
       "/rooms/crew/role",
       "/rooms/crew/role/remove",
       "/rooms/crew/remove",
@@ -2447,6 +2582,11 @@ export default {
         const body = await readBody(request);
         if (!body) return json({ error: "Invalid request body" }, 400);
         return await updateRoomSettings(env, uid, body);
+      }
+      if (path === "/rooms/moderation" && request.method === "POST") {
+        const body = await readBody(request);
+        if (!body) return json({error:"Invalid request body"},400);
+        return await roomModeration(env,uid,body,ctx);
       }
       if (path === "/rooms/crew/role" && request.method === "POST") {
         const body = await readBody(request);
