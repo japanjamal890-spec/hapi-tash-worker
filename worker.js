@@ -1435,7 +1435,7 @@ async function getRoomDetailsData(env, uid, roomId) {
   const permissionRows = await env.DB.prepare('SELECT permission FROM room_permissions WHERE room_id=? AND role=? AND enabled=1').bind(roomId,myRole).all();
   return {
     ...room,
-    my_permissions: myRole === 'leader' ? moderationPermissions : (permissionRows.results || []).map(x=>x.permission),
+    my_permissions: myRole === 'leader' ? moderationPermissions : (room.is_member ? (permissionRows.results || []).map(x=>x.permission) : []),
     members: seats,
     mic_seats: micSeats,
     crew: crewResult.results || [],
@@ -2266,6 +2266,12 @@ async function roomModeration(env, uid, body, ctx) {
   const room = await env.DB.prepare('SELECT owner_uid FROM rooms WHERE id=?').bind(roomId).first();
   if (!room) return json({error:'Room not found'},404);
   const owner = room.owner_uid === uid;
+  if (op === 'access') {
+    const role = await roomRole(env,roomId,uid);
+    const permissions = [];
+    for (const p of moderationPermissions) if (await roomAllowed(env,roomId,uid,p)) permissions.push(p);
+    return json({ok:true,role,permissions});
+  }
   if (op === 'permissions') {
     if (!owner) return json({error:'Leader only'},403);
     const rows = await env.DB.prepare('SELECT role,permission,enabled FROM room_permissions WHERE room_id=?').bind(roomId).all();
@@ -2284,8 +2290,8 @@ async function roomModeration(env, uid, body, ctx) {
     if (!await roomAllowed(env,roomId,uid,'room_lock')) return json({error:'Permission denied'},403);
     if (body.enabled === false) await env.DB.prepare('DELETE FROM room_locks WHERE room_id=?').bind(roomId).run();
     else {
-      const code=cleanString(body.code,6);
-      if (!/^\d{6}$/.test(code)) return json({error:'Enter a 6 digit code'},400);
+      const code=cleanString(body.code,8);
+      if (!/^\d{8}$/.test(code)) return json({error:'Enter an 8 digit code'},400);
       await env.DB.prepare('INSERT INTO room_locks(room_id,code) VALUES(?,?) ON CONFLICT(room_id) DO UPDATE SET code=excluded.code').bind(roomId,code).run();
     }
     return json({ok:true});
@@ -2295,7 +2301,7 @@ async function roomModeration(env, uid, body, ctx) {
     return json({ok:true,locked:!!lock});
   }
   if (op === 'records') {
-    if (!await roomAllowed(env,roomId,uid,'view_records') && !await roomAllowed(env,roomId,uid,'kick') && !await roomAllowed(env,roomId,uid,'unban')) return json({error:'Permission denied'},403);
+    if (!await roomAllowed(env,roomId,uid,'view_records') && !await roomAllowed(env,roomId,uid,'kick') && !await roomAllowed(env,roomId,uid,'ban') && !await roomAllowed(env,roomId,uid,'unban')) return json({error:'Permission denied'},403);
     const rows=await env.DB.prepare(`SELECT m.id,m.action,m.active,m.created_at,m.target_uid,m.actor_uid,
       u.name,u.photo_url,u.public_id,a.name AS actor_name,
       m.actor_role AS actor_role
@@ -2327,6 +2333,8 @@ async function roomModeration(env, uid, body, ctx) {
       const result=await env.DB.prepare('INSERT OR IGNORE INTO room_mic_seats(room_id,user_uid,seat_no,is_muted) VALUES(?,?,?,0)').bind(roomId,target,seat).run();
       if (!result.meta.changes) return json({error:'Mic or user already seated'},409);
     }
+    await env.DB.prepare('INSERT INTO room_moderation(room_id,target_uid,actor_uid,action,active,actor_role) VALUES(?,?,?,?,0,?)')
+      .bind(roomId,target,uid,action,actorRole[0].toUpperCase()+actorRole.slice(1)).run();
     const task=publishRoomState(env,roomId,{type:'moderation',action,uid:target,at:Date.now()});
     if (ctx?.waitUntil) ctx.waitUntil(task); else await task;
     return json({ok:true});
@@ -2334,6 +2342,7 @@ async function roomModeration(env, uid, body, ctx) {
   const statements=[];
   if (action==='unban' || action==='unkick') {
     statements.push(env.DB.prepare('UPDATE room_moderation SET active=0 WHERE room_id=? AND target_uid=? AND action=? AND active=1').bind(roomId,target,action==='unban'?'ban':'kick'));
+    statements.push(env.DB.prepare('INSERT INTO room_moderation(room_id,target_uid,actor_uid,action,active,actor_role) VALUES(?,?,?,?,0,?)').bind(roomId,target,uid,action,actorRole[0].toUpperCase()+actorRole.slice(1)));
   } else {
     if (action==='kick' || action==='ban') {
       statements.push(env.DB.prepare('DELETE FROM room_presence WHERE room_id=? AND user_uid=?').bind(roomId,target));
