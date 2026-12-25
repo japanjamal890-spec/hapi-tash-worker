@@ -1436,6 +1436,7 @@ async function getRoomDetailsData(env, uid, roomId) {
   const permissionRows = await env.DB.prepare('SELECT permission FROM room_permissions WHERE room_id=? AND role=? AND enabled=1').bind(roomId,myRole).all();
   return {
     ...room,
+    mic_layout: await getMicLayout(env, roomId),
     my_banned: !!(await env.DB.prepare("SELECT 1 FROM room_moderation WHERE room_id=? AND target_uid=? AND action='ban' AND active=1").bind(roomId,uid).first()),
     my_permissions: myRole === 'leader' ? moderationPermissions : (room.is_member ? (permissionRows.results || []).map(x=>x.permission) : []),
     members: seats,
@@ -1577,6 +1578,7 @@ async function publishRoomState(env, roomId, event) {
     WHERE r.id = ?
   `).bind(roomId).first();
   if (!room) return;
+  room.mic_layout = await getMicLayout(env, roomId);
   const now = Math.floor(Date.now() / 1000);
   const people = await env.DB.prepare(`
     SELECT rp.user_uid, u.public_id, u.name, u.photo_url,
@@ -1741,7 +1743,7 @@ async function updateRoomMic(env, uid, body, ctx) {
       WHERE room_id = ? AND user_uid = ?
     `).bind(isMuted ? 1 : 0, roomId, uid).run();
   } else {
-    if (!Number.isInteger(seatNo) || seatNo < 1 || seatNo > 15) {
+    if (!Number.isInteger(seatNo) || seatNo < 1 || seatNo > await getMicLayout(env, roomId)) {
       return json({ error: 'Invalid microphone number.' }, 400);
     }
 
@@ -2256,6 +2258,27 @@ async function ensureModeration(env) {
   moderationReady = true;
 }
 const moderationPermissions = ['give_mic','remove_mic','mute_mic','invite_mic','kick','ban','unban','room_lock','view_records','invite_crew'];
+async function getMicLayout(env, roomId) {
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS room_mic_layout (room_id TEXT PRIMARY KEY, seats INTEGER NOT NULL)').run();
+  const row = await env.DB.prepare('SELECT seats FROM room_mic_layout WHERE room_id=?').bind(roomId).first();
+  return [5,10,11,12,15].includes(Number(row?.seats)) ? Number(row.seats) : 15;
+}
+async function setMicLayout(env, uid, body, ctx) {
+  await ensureRoomsTables(env);
+  await ensureModeration(env);
+  const roomId = cleanString(body.roomId,64), seats = Number(body.seats);
+  if (!roomId || ![5,10,11,12,15].includes(seats)) return json({error:'Invalid layout'},400);
+  const role = await roomRole(env,roomId,uid);
+  if (!['leader','deputy','incharge'].includes(role)) return json({error:'Not allowed'},403);
+  await getMicLayout(env,roomId);
+  await env.DB.batch([
+    env.DB.prepare('INSERT INTO room_mic_layout(room_id,seats) VALUES(?,?) ON CONFLICT(room_id) DO UPDATE SET seats=excluded.seats').bind(roomId,seats),
+    env.DB.prepare('DELETE FROM room_mic_seats WHERE room_id=? AND seat_no>?').bind(roomId,seats)
+  ]);
+  const task = publishRoomState(env,roomId,{type:'layout'});
+  if (ctx?.waitUntil) ctx.waitUntil(task); else await task;
+  return json({ok:true,seats});
+}
 async function roomRole(env, roomId, uid) {
   const r = await env.DB.prepare(`SELECT CASE WHEN r.owner_uid = ? THEN 'leader'
     WHEN EXISTS(SELECT 1 FROM room_crew_roles c WHERE c.room_id=r.id AND c.user_uid=? AND c.role='deputy') THEN 'deputy'
@@ -2604,6 +2627,11 @@ export default {
         const body = await readBody(request);
         if (!body) return json({ error: "Invalid request body" }, 400);
         return await updateRoomSettings(env, uid, body);
+      }
+      if (path === "/rooms/mic-layout" && request.method === "POST") {
+        const body = await readBody(request);
+        if (!body) return json({error:"Invalid body"},400);
+        return await setMicLayout(env,uid,body,ctx);
       }
       if (path === "/rooms/moderation" && request.method === "POST") {
         const body = await readBody(request);
