@@ -1424,6 +1424,7 @@ async function getRoomDetailsData(env, uid, roomId) {
   `).bind(uid, room.owner_uid, roomId, room.owner_uid).all();
   const visitorsResult = await env.DB.prepare(`
     SELECT rp.user_uid, rp.last_seen_at, u.public_id, u.name, u.photo_url,
+      EXISTS(SELECT 1 FROM room_moderation m WHERE m.room_id=rp.room_id AND m.target_uid=rp.user_uid AND m.action='ban' AND m.active=1) AS is_banned,
       rp.user_uid = ? AS is_me, rp.user_uid = ? AS is_owner
     FROM room_presence rp
     JOIN users u ON u.uid = rp.user_uid
@@ -1435,6 +1436,7 @@ async function getRoomDetailsData(env, uid, roomId) {
   const permissionRows = await env.DB.prepare('SELECT permission FROM room_permissions WHERE room_id=? AND role=? AND enabled=1').bind(roomId,myRole).all();
   return {
     ...room,
+    my_banned: !!(await env.DB.prepare("SELECT 1 FROM room_moderation WHERE room_id=? AND target_uid=? AND action='ban' AND active=1").bind(roomId,uid).first()),
     my_permissions: myRole === 'leader' ? moderationPermissions : (room.is_member ? (permissionRows.results || []).map(x=>x.permission) : []),
     members: seats,
     mic_seats: micSeats,
@@ -1635,8 +1637,8 @@ async function enterRoomPresence(env, uid, body) {
 
   await ensureModeration(env);
   const owner = await env.DB.prepare('SELECT owner_uid FROM rooms WHERE id=?').bind(roomId).first();
-  const restricted = await env.DB.prepare(`SELECT action FROM room_moderation WHERE room_id=? AND target_uid=? AND active=1 AND action IN ('kick','ban') LIMIT 1`).bind(roomId,uid).first();
-  if (restricted && owner.owner_uid !== uid) return json({error:'You are kicked or banned from this room.'},403);
+  const restricted = await env.DB.prepare(`SELECT action FROM room_moderation WHERE room_id=? AND target_uid=? AND active=1 AND action = 'kick' LIMIT 1`).bind(roomId,uid).first();
+  if (restricted && owner.owner_uid !== uid) return json({error:'You were kicked from this room.',kicked:true},403);
   const lock = await env.DB.prepare('SELECT code FROM room_locks WHERE room_id=?').bind(roomId).first();
   const alreadyInside = await env.DB.prepare('SELECT 1 FROM room_presence WHERE room_id=? AND user_uid=? AND last_seen_at>=?').bind(roomId,uid,Math.floor(Date.now()/1000)-75).first();
   if (lock && owner.owner_uid !== uid && !alreadyInside && String(body.code || '') !== lock.code)
@@ -1708,6 +1710,10 @@ async function updateRoomMic(env, uid, body, ctx) {
     WHERE room_id = ? AND user_uid = ? AND last_seen_at >= ?
   `).bind(roomId, uid, now - 75).first();
   if (!presence) return json({ error: 'Enter the room before using a microphone.' }, 403);
+
+  await ensureModeration(env);
+  const banned = await env.DB.prepare("SELECT 1 FROM room_moderation WHERE room_id=? AND target_uid=? AND action='ban' AND active=1").bind(roomId,uid).first();
+  if (banned && action !== 'leave') return json({error:'You are banned from room actions.'},403);
 
   let assignedSeatNo = null;
   let isMuted = false;
@@ -1835,6 +1841,9 @@ async function sendRoomChatMessage(env, uid, body) {
     'SELECT 1 AS ok FROM room_presence WHERE room_id = ? AND user_uid = ? AND last_seen_at >= ?'
   ).bind(roomId, uid, Math.floor(now / 1000) - 75).first();
   if (!presence) return json({ error: 'Enter the room before sending a message.' }, 403);
+  await ensureModeration(env);
+  const banned = await env.DB.prepare("SELECT 1 FROM room_moderation WHERE room_id=? AND target_uid=? AND action='ban' AND active=1").bind(roomId,uid).first();
+  if (banned) return json({error:'You are banned from chatting.'},403);
   const user = await env.DB.prepare('SELECT name, photo_url FROM users WHERE uid = ?').bind(uid).first();
   let replyName = '';
   let replyMessage = '';
@@ -2164,6 +2173,8 @@ async function micInviteApi(env, uid, body, operation, ctx) {
     const seat = Number(body.seatNo);
     if (!target || target === uid || !Number.isInteger(seat) || seat < 1 || seat > 15)
       return json({error: 'Invalid user or microphone'}, 400);
+    const banned = await env.DB.prepare("SELECT 1 FROM room_moderation WHERE room_id=? AND target_uid=? AND action='ban' AND active=1").bind(roomId,target).first();
+    if (banned) return json({error:'User is banned'},403);
     const available = await env.DB.prepare(`SELECT 1 AS ok WHERE
       EXISTS(SELECT 1 FROM room_presence WHERE room_id = ? AND user_uid = ? AND last_seen_at >= ?)
       AND NOT EXISTS(SELECT 1 FROM room_mic_seats WHERE room_id = ? AND seat_no = ?)
@@ -2195,6 +2206,8 @@ async function micInviteApi(env, uid, body, operation, ctx) {
       if (!res.meta.changes) return json({error: 'Invitation already handled'}, 409);
       return json({ok: true});
     }
+    const banned = await env.DB.prepare("SELECT 1 FROM room_moderation WHERE room_id=? AND target_uid=? AND action='ban' AND active=1").bind(roomId,uid).first();
+    if (banned) return json({error:'You are banned from room actions'},403);
     if (!(await roomAllowed(env, roomId, invite.sender_uid, 'invite_mic')))
       return json({error: 'Inviter no longer has permission'}, 403);
     // The conditional insert and status update execute in one D1 transaction.
@@ -2254,7 +2267,7 @@ async function roomAllowed(env, roomId, uid, permission) {
   await ensureModeration(env);
   const role = await roomRole(env,roomId,uid);
   if (role === 'leader') return true;
-  if (!role) return false;
+  if (!role || role === 'crew') return false;
   const member = await env.DB.prepare('SELECT 1 FROM room_crew WHERE room_id=? AND user_uid=?').bind(roomId,uid).first();
   if (!member) return false;
   const row = await env.DB.prepare('SELECT enabled FROM room_permissions WHERE room_id=? AND role=? AND permission=?').bind(roomId,role,permission).first();
@@ -2344,7 +2357,7 @@ async function roomModeration(env, uid, body, ctx) {
     statements.push(env.DB.prepare('UPDATE room_moderation SET active=0 WHERE room_id=? AND target_uid=? AND action=? AND active=1').bind(roomId,target,action==='unban'?'ban':'kick'));
     statements.push(env.DB.prepare('INSERT INTO room_moderation(room_id,target_uid,actor_uid,action,active,actor_role) VALUES(?,?,?,?,0,?)').bind(roomId,target,uid,action,actorRole[0].toUpperCase()+actorRole.slice(1)));
   } else {
-    if (action==='kick' || action==='ban') {
+    if (action==='kick') {
       statements.push(env.DB.prepare('DELETE FROM room_presence WHERE room_id=? AND user_uid=?').bind(roomId,target));
     }
     statements.push(env.DB.prepare('DELETE FROM room_mic_seats WHERE room_id=? AND user_uid=?').bind(roomId,target));
