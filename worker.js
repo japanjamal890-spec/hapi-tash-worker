@@ -2063,6 +2063,138 @@ async function zegoUserIdFromFirebaseUid(uid) {
 
 
 
+
+// -------------------------------------
+// ROOM MICROPHONE INVITATIONS
+// -------------------------------------
+async function ensureMicInvites(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS room_mic_invites (
+    id TEXT PRIMARY KEY, room_id TEXT NOT NULL, sender_uid TEXT NOT NULL,
+    receiver_uid TEXT NOT NULL, seat_no INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    FOREIGN KEY(room_id) REFERENCES rooms(id) ON DELETE CASCADE
+  )`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mic_invites_receiver
+    ON room_mic_invites(room_id, receiver_uid, status)`).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_mic_invites_sender
+    ON room_mic_invites(room_id, sender_uid, status)`).run();
+}
+
+async function micInviteRole(env, roomId, uid) {
+  const row = await env.DB.prepare(`SELECT CASE
+    WHEN r.owner_uid = ? THEN 'Leader'
+    WHEN EXISTS(SELECT 1 FROM room_crew_roles cr WHERE cr.room_id = r.id AND cr.user_uid = ? AND cr.role = 'deputy') THEN 'Deputy'
+    WHEN EXISTS(SELECT 1 FROM room_crew_roles cr WHERE cr.room_id = r.id AND cr.user_uid = ? AND cr.role = 'incharge') THEN 'Incharge'
+    ELSE '' END AS role FROM rooms r WHERE r.id = ?`)
+    .bind(uid, uid, uid, roomId).first();
+  return row?.role || '';
+}
+
+async function micInviteApi(env, uid, body, operation, ctx) {
+  await ensureRoomsTables(env);
+  await ensureMicInvites(env);
+  const roomId = cleanString(body.roomId, 64);
+  const now = Math.floor(Date.now() / 1000);
+  if (!roomId) return json({error: 'Room ID required'}, 400);
+  const present = await env.DB.prepare(`SELECT 1 AS ok FROM room_presence
+    WHERE room_id = ? AND user_uid = ? AND last_seen_at >= ?`)
+    .bind(roomId, uid, now - 75).first();
+  if (!present) return json({error: 'Enter the room first'}, 403);
+  await env.DB.prepare(`UPDATE room_mic_invites SET status = 'expired', updated_at = ?
+    WHERE room_id = ? AND status = 'pending' AND created_at < ?`)
+    .bind(now, roomId, now - 60).run();
+
+  if (operation === 'poll') {
+    const incoming = await env.DB.prepare(`SELECT i.id, i.seat_no, i.created_at,
+      u.name AS sender_name, u.photo_url AS sender_photo_url,
+      CASE WHEN r.owner_uid = i.sender_uid THEN 'Leader'
+        WHEN EXISTS(SELECT 1 FROM room_crew_roles cr WHERE cr.room_id = i.room_id AND cr.user_uid = i.sender_uid AND cr.role = 'deputy') THEN 'Deputy'
+        WHEN EXISTS(SELECT 1 FROM room_crew_roles cr WHERE cr.room_id = i.room_id AND cr.user_uid = i.sender_uid AND cr.role = 'incharge') THEN 'Incharge'
+        ELSE '' END AS sender_role
+      FROM room_mic_invites i JOIN users u ON u.uid = i.sender_uid
+      JOIN rooms r ON r.id = i.room_id
+      WHERE i.room_id = ? AND i.receiver_uid = ? AND i.status = 'pending'
+      ORDER BY i.created_at ASC LIMIT 10`).bind(roomId, uid).all();
+    const results = await env.DB.prepare(`SELECT i.id, i.status, u.name AS receiver_name
+      FROM room_mic_invites i JOIN users u ON u.uid = i.receiver_uid
+      WHERE i.room_id = ? AND i.sender_uid = ? AND i.status IN ('ignored','accepted','expired')
+      ORDER BY i.updated_at ASC LIMIT 30`).bind(roomId, uid).all();
+    return json({ok: true, incoming: incoming.results || [], results: results.results || []});
+  }
+
+  if (operation === 'ack') {
+    const id = cleanString(body.inviteId, 64);
+    await env.DB.prepare(`UPDATE room_mic_invites SET status = 'delivered', updated_at = ?
+      WHERE id = ? AND room_id = ? AND sender_uid = ? AND status IN ('ignored','accepted','expired')`)
+      .bind(now, id, roomId, uid).run();
+    return json({ok: true});
+  }
+
+  if (operation === 'send') {
+    const role = await micInviteRole(env, roomId, uid);
+    if (!role) return json({error: 'Only Leader, Deputy or Incharge can invite'}, 403);
+    const target = cleanString(body.userUid, 128);
+    const seat = Number(body.seatNo);
+    if (!target || target === uid || !Number.isInteger(seat) || seat < 1 || seat > 15)
+      return json({error: 'Invalid user or microphone'}, 400);
+    const available = await env.DB.prepare(`SELECT 1 AS ok WHERE
+      EXISTS(SELECT 1 FROM room_presence WHERE room_id = ? AND user_uid = ? AND last_seen_at >= ?)
+      AND NOT EXISTS(SELECT 1 FROM room_mic_seats WHERE room_id = ? AND seat_no = ?)
+      AND NOT EXISTS(SELECT 1 FROM room_mic_seats WHERE room_id = ? AND user_uid = ?)`)
+      .bind(roomId, target, now - 75, roomId, seat, roomId, target).first();
+    if (!available) return json({error: 'User or microphone is unavailable'}, 409);
+    const id = crypto.randomUUID();
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE room_mic_invites SET status = 'expired', updated_at = ?
+        WHERE room_id = ? AND receiver_uid = ? AND status = 'pending'`).bind(now, roomId, target),
+      env.DB.prepare(`INSERT INTO room_mic_invites
+        (id,room_id,sender_uid,receiver_uid,seat_no,status,created_at,updated_at)
+        VALUES (?,?,?,?,?,'pending',?,?)`).bind(id,roomId,uid,target,seat,now,now)
+    ]);
+    return json({ok: true, inviteId: id});
+  }
+
+  if (operation === 'respond') {
+    const id = cleanString(body.inviteId, 64);
+    const action = cleanString(body.action, 12).toLowerCase();
+    if (!id || !['invite','ignore'].includes(action)) return json({error: 'Invalid response'}, 400);
+    const invite = await env.DB.prepare(`SELECT * FROM room_mic_invites
+      WHERE id = ? AND room_id = ? AND receiver_uid = ? AND status = 'pending'`)
+      .bind(id,roomId,uid).first();
+    if (!invite) return json({error: 'Invitation expired or already handled'}, 409);
+    if (action === 'ignore') {
+      const res = await env.DB.prepare(`UPDATE room_mic_invites SET status = 'ignored', updated_at = ?
+        WHERE id = ? AND receiver_uid = ? AND status = 'pending'`).bind(now,id,uid).run();
+      if (!res.meta.changes) return json({error: 'Invitation already handled'}, 409);
+      return json({ok: true});
+    }
+    if (!(await micInviteRole(env, roomId, invite.sender_uid)))
+      return json({error: 'Inviter no longer has permission'}, 403);
+    // The conditional insert and status update execute in one D1 transaction.
+    const results = await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO room_mic_seats (room_id,user_uid,seat_no,is_muted)
+        SELECT i.room_id,i.receiver_uid,i.seat_no,0 FROM room_mic_invites i
+        WHERE i.id = ? AND i.receiver_uid = ? AND i.status = 'pending'
+          AND i.created_at >= ?
+          AND EXISTS(SELECT 1 FROM room_presence p WHERE p.room_id = i.room_id AND p.user_uid = i.receiver_uid AND p.last_seen_at >= ?)
+          AND EXISTS(SELECT 1 FROM rooms r WHERE r.id = i.room_id AND
+            (r.owner_uid = i.sender_uid OR EXISTS(SELECT 1 FROM room_crew_roles cr
+              WHERE cr.room_id = i.room_id AND cr.user_uid = i.sender_uid AND cr.role IN ('deputy','incharge'))))`)
+        .bind(id,uid,now-60,now-75),
+      env.DB.prepare(`UPDATE room_mic_invites SET status = 'accepted', updated_at = ?
+        WHERE id = ? AND receiver_uid = ? AND status = 'pending' AND changes() = 1`)
+        .bind(now,id,uid)
+    ]);
+    if (!results[0]?.meta?.changes || !results[1]?.meta?.changes)
+      return json({error: 'Microphone is no longer available'}, 409);
+    const task = publishRoomState(env, roomId, {type:'mic_taken',uid,seat_no:invite.seat_no,is_muted:0,at:Date.now()});
+    if (ctx?.waitUntil) ctx.waitUntil(task); else await task;
+    return json({ok:true, seatNo:invite.seat_no});
+  }
+  return json({error:'Invalid operation'},400);
+}
+
 // -------------------------------------
 // MAIN WORKER
 // -------------------------------------
@@ -2137,6 +2269,7 @@ export default {
       "/rooms/enter",
       "/rooms/heartbeat",
       "/rooms/mic",
+      "/rooms/mic/invites",
       "/rooms/exit",
       "/rooms/leave",
       "/rooms/chat",
@@ -2176,6 +2309,12 @@ export default {
 
     try {
             // ZEGO LIVE AUDIO TOKEN
+      if (path === "/rooms/mic/invites" && request.method === "POST") {
+        const body = await readBody(request);
+        if (!body) return json({ error: "Invalid request body" }, 400);
+        return await micInviteApi(env, uid, body, cleanString(body.operation, 12), ctx);
+      }
+
       if (path === "/zego/room-token" && request.method === "POST") {
         await ensureRoomsTables(env);
         const body = await readBody(request);
