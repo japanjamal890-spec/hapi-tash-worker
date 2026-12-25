@@ -1106,7 +1106,14 @@ async function getChatMessages(env, uid, publicId) {
 // -------------------------------------
 // ROOMS: persistent rooms, follows and fifteen member seats
 // -------------------------------------
+let roomsTablesReady = false;
 async function ensureRoomsTables(env) {
+  if (roomsTablesReady) return;
+  await initializeRoomsTables(env);
+  roomsTablesReady = true;
+}
+
+async function initializeRoomsTables(env) {
   await env.DB.batch([
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS rooms (
       id TEXT PRIMARY KEY,
@@ -2067,7 +2074,14 @@ async function zegoUserIdFromFirebaseUid(uid) {
 // -------------------------------------
 // ROOM MICROPHONE INVITATIONS
 // -------------------------------------
+let micInvitesReady = false;
 async function ensureMicInvites(env) {
+  if (micInvitesReady) return;
+  await initializeMicInvites(env);
+  micInvitesReady = true;
+}
+
+async function initializeMicInvites(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS room_mic_invites (
     id TEXT PRIMARY KEY, room_id TEXT NOT NULL, sender_uid TEXT NOT NULL,
     receiver_uid TEXT NOT NULL, seat_no INTEGER NOT NULL,
