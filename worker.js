@@ -2462,6 +2462,7 @@ export default {
       "/rooms/enter",
       "/rooms/heartbeat",
       "/rooms/mic",
+      "/rooms/reaction",
       "/rooms/mic/invites",
       "/rooms/exit",
       "/rooms/leave",
@@ -2610,6 +2611,29 @@ export default {
         const body = await readBody(request);
         if (!body) return json({ error: "Invalid request body" }, 400);
         return await leaveRoom(env, uid, body);
+      }
+      if (path === "/rooms/reaction" && request.method === "POST") {
+        const body = await readBody(request);
+        if (!body) return json({error: "Invalid body"}, 400);
+        const roomId = cleanString(body.roomId, 64);
+        const reaction = Number(body.reaction);
+        if (!roomId || !Number.isInteger(reaction) || reaction < 0 || reaction > 14)
+          return json({error: "Invalid reaction"}, 400);
+        await ensureModeration(env);
+        const seat = await env.DB.prepare(`SELECT ms.seat_no FROM room_mic_seats ms
+          JOIN room_presence rp ON rp.room_id=ms.room_id AND rp.user_uid=ms.user_uid
+          WHERE ms.room_id=? AND ms.user_uid=? AND rp.last_seen_at>=?`)
+          .bind(roomId, uid, Math.floor(Date.now()/1000)-75).first();
+        const banned = await env.DB.prepare("SELECT 1 FROM room_moderation WHERE room_id=? AND target_uid=? AND action='ban' AND active=1").bind(roomId,uid).first();
+        if (!seat || banned) return json({error: "Reaction requires a mic seat"}, 403);
+        if (!env.ROOM_HUB) return json({error: "Room live service unavailable"}, 503);
+        const hub = env.ROOM_HUB.get(env.ROOM_HUB.idFromName(roomId));
+        const result = await hub.fetch("https://room-hub.internal/reaction", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({uid, seatNo: seat.seat_no, reaction, at: Date.now()})
+        });
+        if (!result.ok) return json({error: "Reaction unavailable"}, 503);
+        return json({ok: true});
       }
       if (path === "/rooms/chat" && request.method === "GET") {
         return await getRoomChat(env, uid, url.searchParams.get("roomId"));
@@ -2843,6 +2867,14 @@ export class RoomHub {
 
   async fetch(request) {
     const url = new URL(request.url);
+    if (url.pathname === "/reaction" && request.method === "POST") {
+      const event = await request.json();
+      const message = JSON.stringify({type: "room_reaction", ...event});
+      for (const socket of this.state.getWebSockets()) {
+        try { socket.send(message); } catch {}
+      }
+      return new Response("ok");
+    }
     if (url.pathname === "/publish" && request.method === "POST") {
       const payload = await request.json();
 if (!payload || !payload.snapshot) {
