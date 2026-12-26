@@ -2470,6 +2470,7 @@ export default {
       "/rooms/description",
       "/rooms/settings",
       "/rooms/moderation",
+      "/rooms/mic-layout",
       "/rooms/crew/role",
       "/rooms/crew/role/remove",
       "/rooms/crew/remove",
