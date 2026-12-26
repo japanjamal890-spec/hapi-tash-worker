@@ -2617,7 +2617,7 @@ export default {
         if (!body) return json({error: "Invalid body"}, 400);
         const roomId = cleanString(body.roomId, 64);
         const reaction = Number(body.reaction);
-        if (!roomId || !Number.isInteger(reaction) || reaction < 0 || reaction > 14)
+        if (!roomId || !Number.isInteger(reaction) || reaction < 0 || reaction > 15)
           return json({error: "Invalid reaction"}, 400);
         await ensureModeration(env);
         const seat = await env.DB.prepare(`SELECT ms.seat_no FROM room_mic_seats ms
