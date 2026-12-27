@@ -1398,19 +1398,27 @@ async function getRoomDetailsData(env, uid, roomId) {
     return member || { seat_no: i + 1, empty: true };
   });
   const micResult = await env.DB.prepare(`
-    SELECT ms.seat_no, ms.user_uid, ms.is_muted, u.public_id, u.name, u.photo_url,
-      ms.user_uid = ? AS is_me,
-      ms.user_uid = ? AS is_owner
-    FROM room_mic_seats ms
-    JOIN users u ON u.uid = ms.user_uid
-    WHERE ms.room_id = ?
-    ORDER BY ms.seat_no ASC
-  `).bind(uid, room.owner_uid, roomId).all();
+  SELECT ms.seat_no, ms.user_uid, ms.is_muted,
+    u.public_id, u.name, u.photo_url,
+    EXISTS(
+      SELECT 1 FROM room_moderation m
+      WHERE m.room_id = ms.room_id
+        AND m.target_uid = ms.user_uid
+        AND m.action = 'ban'
+        AND m.active = 1
+    ) AS is_banned,
+    ms.user_uid = ? AS is_me,
+    ms.user_uid = ? AS is_owner
+  FROM room_mic_seats ms
+  JOIN users u ON u.uid = ms.user_uid
+  WHERE ms.room_id = ?
+  ORDER BY ms.seat_no ASC
+`).bind(uid, room.owner_uid, roomId).all();
 
-  const micSeats = Array.from({ length: 15 }, (_, i) => {
-    const member = (micResult.results || []).find(x => x.seat_no === i + 1);
-    return member || { seat_no: i + 1, empty: true };
-  });
+const micSeats = Array.from({ length: 15 }, (_, i) => {
+  const member = (micResult.results || []).find(x => x.seat_no === i + 1);
+  return member || { seat_no: i + 1, empty: true };
+});
   
   const crewResult = await env.DB.prepare(`
     SELECT rc.user_uid, rc.joined_at, u.public_id, u.name, u.photo_url,
