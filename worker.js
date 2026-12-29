@@ -171,8 +171,37 @@ async function readBody(request) {
   }
 }
 
+async function ensureCosmeticsTable(env) {
+  await env.DB.prepare(`
+    CREATE TABLE IF NOT EXISTS profile_cosmetics (
+      uid TEXT PRIMARY KEY,
+      frame TEXT DEFAULT '',
+      card TEXT DEFAULT '',
+      ornament TEXT DEFAULT '',
+      theme TEXT DEFAULT ''
+    )
+  `).run();
+}
+
+async function getCosmetics(env, uid) {
+  await ensureCosmeticsTable(env);
+
+  const row = await env.DB.prepare(`
+    SELECT frame, card, ornament, theme
+    FROM profile_cosmetics
+    WHERE uid = ?
+  `).bind(uid).first();
+
+  return row || {
+    frame: '',
+    card: '',
+    ornament: '',
+    theme: ''
+  };
+}
+
 async function getOwnProfile(env, uid) {
-  return await env.DB.prepare(`
+  const profile = await env.DB.prepare(`
     SELECT
       public_id,
       name,
@@ -189,6 +218,15 @@ async function getOwnProfile(env, uid) {
     FROM users
     WHERE uid = ?
   `).bind(uid).first();
+
+  if (!profile) return null;
+
+  const cosmetics = await getCosmetics(env, uid);
+
+  return {
+    ...profile,
+    cosmetics
+  };
 }
 
 async function createProfile(env, uid, claims, body) {
