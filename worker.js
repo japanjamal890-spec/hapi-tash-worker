@@ -2754,12 +2754,39 @@ export default {
         return json({ ok: true, profile });
       }
 
-      if (path === "/profile" && request.method === "PATCH") {
+            if (path === "/profile" && request.method === "PATCH") {
         const body = await readBody(request);
         if (!body) return json({ error: "Invalid request body" }, 400);
 
         const existing = await getOwnProfile(env, uid);
         if (!existing) return json({ error: "Profile not found" }, 404);
+
+        if (body.cosmetics && typeof body.cosmetics === "object") {
+          const c = body.cosmetics;
+
+          const frame = cleanString(c.frame ?? "", 100);
+          const card = cleanString(c.card ?? "", 100);
+          const ornament = cleanString(c.ornament ?? "", 100);
+          const theme = cleanString(c.theme ?? "", 100);
+
+          await ensureCosmeticsTable(env);
+
+          await env.DB.prepare(`
+            INSERT INTO profile_cosmetics
+              (uid, frame, card, ornament, theme)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(uid) DO UPDATE SET
+              frame = excluded.frame,
+              card = excluded.card,
+              ornament = excluded.ornament,
+              theme = excluded.theme
+          `).bind(uid, frame, card, ornament, theme).run();
+
+          return json({
+            ok: true,
+            profile: await getOwnProfile(env, uid)
+          });
+        }
 
         const profile = await updateProfile(env, uid, body);
         return json({ ok: true, profile });
@@ -2774,6 +2801,7 @@ export default {
 
         const profile = await env.DB.prepare(`
           SELECT
+            uid,
             public_id,
             name,
             photo_url,
@@ -2791,7 +2819,17 @@ export default {
         `).bind(publicId).first();
 
         if (!profile) return json({ error: "Profile not found" }, 404);
-        return json({ ok: true, profile });
+
+        const cosmetics = await getCosmetics(env, profile.uid);
+        delete profile.uid;
+
+        return json({
+          ok: true,
+          profile: {
+            ...profile,
+            cosmetics
+          }
+        });
       }
 
       // FRIEND REQUEST API
