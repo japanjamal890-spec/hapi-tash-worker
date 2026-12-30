@@ -1458,25 +1458,53 @@ const micSeats = Array.from({ length: 15 }, (_, i) => {
   return member || { seat_no: i + 1, empty: true };
 });
   
+    await ensureCosmeticsTable(env);
+
   const crewResult = await env.DB.prepare(`
-    SELECT rc.user_uid, rc.joined_at, u.public_id, u.name, u.photo_url,
-      rc.user_uid = ? AS is_me, rc.user_uid = ? AS is_owner,
-      (SELECT role FROM room_crew_roles rr WHERE rr.room_id = rc.room_id AND rr.user_uid = rc.user_uid AND rr.role = 'deputy' LIMIT 1) AS is_deputy,
-      (SELECT role FROM room_crew_roles rr WHERE rr.room_id = rc.room_id AND rr.user_uid = rc.user_uid AND rr.role = 'incharge' LIMIT 1) AS is_incharge
+    SELECT rc.user_uid, rc.joined_at,
+      u.public_id, u.name, u.photo_url,
+      COALESCE(pc.frame, '') AS frame,
+      rc.user_uid = ? AS is_me,
+      rc.user_uid = ? AS is_owner,
+      (SELECT role FROM room_crew_roles rr
+        WHERE rr.room_id = rc.room_id
+        AND rr.user_uid = rc.user_uid
+        AND rr.role = 'deputy'
+        LIMIT 1) AS is_deputy,
+      (SELECT role FROM room_crew_roles rr
+        WHERE rr.room_id = rc.room_id
+        AND rr.user_uid = rc.user_uid
+        AND rr.role = 'incharge'
+        LIMIT 1) AS is_incharge
     FROM room_crew rc
     JOIN users u ON u.uid = rc.user_uid
+    LEFT JOIN profile_cosmetics pc
+      ON pc.uid = rc.user_uid
     WHERE rc.room_id = ?
-    ORDER BY CASE WHEN rc.user_uid = ? THEN 0 ELSE 1 END, rc.joined_at ASC
+    ORDER BY CASE WHEN rc.user_uid = ? THEN 0 ELSE 1 END,
+      rc.joined_at ASC
   `).bind(uid, room.owner_uid, roomId, room.owner_uid).all();
+
   const visitorsResult = await env.DB.prepare(`
-    SELECT rp.user_uid, rp.last_seen_at, u.public_id, u.name, u.photo_url,
-      EXISTS(SELECT 1 FROM room_moderation m WHERE m.room_id=rp.room_id AND m.target_uid=rp.user_uid AND m.action='ban' AND m.active=1) AS is_banned,
-      rp.user_uid = ? AS is_me, rp.user_uid = ? AS is_owner
+    SELECT rp.user_uid, rp.last_seen_at,
+      u.public_id, u.name, u.photo_url,
+      COALESCE(pc.frame, '') AS frame,
+      EXISTS(
+        SELECT 1 FROM room_moderation m
+        WHERE m.room_id = rp.room_id
+        AND m.target_uid = rp.user_uid
+        AND m.action = 'ban' AND m.active = 1
+      ) AS is_banned,
+      rp.user_uid = ? AS is_me,
+      rp.user_uid = ? AS is_owner
     FROM room_presence rp
     JOIN users u ON u.uid = rp.user_uid
+    LEFT JOIN profile_cosmetics pc
+      ON pc.uid = rp.user_uid
     WHERE rp.room_id = ? AND rp.last_seen_at >= ?
-    ORDER BY CASE WHEN rp.user_uid = ? THEN 0 ELSE 1 END, rp.last_seen_at DESC
-  `).bind(uid, room.owner_uid, roomId, presenceCutoff, room.owner_uid).all();
+    ORDER BY CASE WHEN rp.user_uid = ? THEN 0 ELSE 1 END,
+      rp.last_seen_at DESC
+  `).bind(uid, room.owner_uid, roomId, presenceCutoff, uid).all();
   await ensureModeration(env);
   const myRole = await roomRole(env,roomId,uid);
   const permissionRows = await env.DB.prepare('SELECT permission FROM room_permissions WHERE room_id=? AND role=? AND enabled=1').bind(roomId,myRole).all();
