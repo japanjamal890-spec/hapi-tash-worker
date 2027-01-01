@@ -178,26 +178,29 @@ async function ensureCosmeticsTable(env) {
       frame TEXT DEFAULT '',
       card TEXT DEFAULT '',
       ornament TEXT DEFAULT '',
-      theme TEXT DEFAULT ''
+      theme TEXT DEFAULT '',
+      entry TEXT DEFAULT ''
     )
   `).run();
+  const columns = await env.DB.prepare('PRAGMA table_info(profile_cosmetics)').all();
+  if (!(columns.results || []).some(column => column.name === 'entry')) {
+    try {
+      await env.DB.prepare("ALTER TABLE profile_cosmetics ADD COLUMN entry TEXT DEFAULT ''").run();
+    } catch (error) {
+      // Another request may have completed the same migration.
+      const current = await env.DB.prepare('PRAGMA table_info(profile_cosmetics)').all();
+      if (!(current.results || []).some(column => column.name === 'entry')) throw error;
+    }
+  }
 }
 
 async function getCosmetics(env, uid) {
   await ensureCosmeticsTable(env);
-
   const row = await env.DB.prepare(`
-    SELECT frame, card, ornament, theme
-    FROM profile_cosmetics
-    WHERE uid = ?
+    SELECT frame, card, ornament, theme, entry
+    FROM profile_cosmetics WHERE uid = ?
   `).bind(uid).first();
-
-  return row || {
-    frame: '',
-    card: '',
-    ornament: '',
-    theme: ''
-  };
+  return row || { frame: '', card: '', ornament: '', theme: '', entry: '' };
 }
 
 async function getOwnProfile(env, uid) {
@@ -1741,7 +1744,15 @@ async function enterRoomPresence(env, uid, body) {
 
   if (!existingPresence) {
     const entrant = await env.DB.prepare('SELECT public_id, name, photo_url FROM users WHERE uid = ?').bind(uid).first();
-    await publishRoomState(env, roomId, { type: 'user_entered', user: { uid, public_id: entrant?.public_id || '', name: entrant?.name || 'User', photo_url: entrant?.photo_url || '' }, at: Date.now() });
+    const cosmetics = await getCosmetics(env, uid);
+    await publishRoomState(env, roomId, {
+      type: 'user_entered',
+      user: {
+        uid, public_id: entrant?.public_id || '', name: entrant?.name || 'User',
+        photo_url: entrant?.photo_url || '', entry: cosmetics.entry || ''
+      },
+      at: Date.now()
+    });
   } else {
     await publishRoomState(env, roomId, { type: 'presence_heartbeat', uid, at: Date.now() });
   }
@@ -2792,23 +2803,20 @@ export default {
         if (body.cosmetics && typeof body.cosmetics === "object") {
           const c = body.cosmetics;
 
-          const frame = cleanString(c.frame ?? "", 100);
-          const card = cleanString(c.card ?? "", 100);
-          const ornament = cleanString(c.ornament ?? "", 100);
-          const theme = cleanString(c.theme ?? "", 100);
-
           await ensureCosmeticsTable(env);
-
-          await env.DB.prepare(`
-            INSERT INTO profile_cosmetics
-              (uid, frame, card, ornament, theme)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(uid) DO UPDATE SET
-              frame = excluded.frame,
-              card = excluded.card,
-              ornament = excluded.ornament,
-              theme = excluded.theme
-          `).bind(uid, frame, card, ornament, theme).run();
+          const fields = ['frame', 'card', 'ornament', 'theme', 'entry'];
+          const provided = fields.filter(key => Object.prototype.hasOwnProperty.call(c, key));
+          if (provided.length) {
+            const values = provided.map(key => cleanString(c[key], 100));
+            await env.DB.prepare(`
+              INSERT INTO profile_cosmetics (uid) VALUES (?)
+              ON CONFLICT(uid) DO NOTHING
+            `).bind(uid).run();
+            await env.DB.prepare(`
+              UPDATE profile_cosmetics SET ${provided.map(key => `${key} = ?`).join(', ')}
+              WHERE uid = ?
+            `).bind(...values, uid).run();
+          }
 
           return json({
             ok: true,
