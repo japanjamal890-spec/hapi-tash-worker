@@ -1492,6 +1492,7 @@ const micSeats = Array.from({ length: 15 }, (_, i) => {
     SELECT rp.user_uid, rp.last_seen_at,
       u.public_id, u.name, u.photo_url,
       COALESCE(pc.frame, '') AS frame,
+      COALESCE(pc.entry, '') AS entry,
       EXISTS(
         SELECT 1 FROM room_moderation m
         WHERE m.room_id = rp.room_id
